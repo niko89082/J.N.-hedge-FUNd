@@ -1,0 +1,160 @@
+Great choice. For a LightGBM that predicts 5-day forward returns (or 5-day excess returns), you want a diverse, leakage-safe, cross-sectionally normalized feature set. Below is a practical menu you can pull from. I’ll note transforms and leakage traps where it matters.
+
+⸻
+
+Target (for reference)
+	•	y = 5-day forward return (log or simple) or excess return vs a benchmark:
+y_{t,i} = \log(P_{t+5,i}/P_{t,i}) - \log(P_{t+5,\text{mkt}}/P_{t,\text{mkt}})
+
+⸻
+
+Core design rules (super important)
+	•	Compute all features with data available by close at day t, then shift features by +1 day relative to y (so features at t predict y at t+1…t+5).
+	•	Use cross-sectional transforms each day: z-scores or percentiles within the trading universe (helps comparability and stability).
+	•	Winsorize/clip extreme values (e.g., 1st–99th pct).
+	•	For fundamentals, apply reporting lags (10–20 trading days after filing is a common conservative choice).
+
+⸻
+
+A) Momentum & Trend (multi-horizon; strongest baselines)
+	•	Trailing returns: r_1, r_5, r_10, r_20, r_60 (log returns).
+	•	Transforms: cross-sectional z-score; also provide rank versions.
+	•	Moving-average gap: (P - \text{SMA}{10})/\text{SMA}{10}, (P - \text{SMA}{20})/\text{SMA}{20}.
+	•	Slope of SMA: slope of SMA(10) over last 5 days (OLS slope).
+	•	MACD-style: EMA(12)–EMA(26), and signal line; use the difference and its z-score.
+	•	Breakout flags: price vs highest high/lowest low over lookbacks (e.g., 20-day high percentile).
+
+Why: 5-day targets often respond to short/mid-term momentum and recent breakouts.
+
+⸻
+
+B) Mean Reversion / Overbought-Oversold
+	•	RSI(14) and stochastic %K/%D; use rank or z-score (RSI is bounded 0–100).
+	•	Bollinger position: (P - \mu_{20})/\sigma_{20}.
+	•	Distance to SMA combined with 1–3 day reversal (e.g., -r_1, -r_3).
+
+Why: short horizons often exhibit micro mean-reversion after sharp moves.
+
+⸻
+
+C) Volatility & Risk
+	•	Realized vol: stdev of daily log returns over 5, 10, 20 days (log-scaled, then z-score).
+	•	Parkinson / Garman-Klass estimators from OHLC (more efficient vol).
+	•	ATR(14) and ATR/Price ratio.
+
+Why: vol proxies help LightGBM learn risk-adjusted effects and position sizing hints.
+
+⸻
+
+D) Liquidity & Microstructure-lite
+	•	Log(volume) and volume z-score over 20 days.
+	•	Turnover: (volume × price) / market cap.
+	•	Dollar volume (ADV_5, ADV_20).
+	•	Volume surge: volume today / SMA(volume, 20).
+	•	High-low spread proxy: (High–Low)/Close; if you have it, use quoted spread or effective spread.
+
+Why: costs/slippage correlate with liquidity; also volume anomalies often precede short-term moves.
+
+⸻
+
+E) Event-proximity (simple, leakage-safe)
+	•	Days to next earnings and days since last earnings (use a calendar; no post-event info!).
+	•	Post-earnings drift flag: 1–5 day window after earnings day (binary).
+	•	Recent gap: open-to-prev-close gap size; include sign and magnitude.
+
+Why: 5-day returns are very sensitive to earnings windows and gaps.
+
+⸻
+
+F) Cross-sectional Factors (value/quality—use lagged fundamentals)
+
+(Apply a conservative reporting lag before features become “known.”)
+	•	Value: log(B/P), log(E/P), EV/EBITDA (invert expensive ones), sales/price.
+	•	Quality/Profitability: ROE, ROA, gross margin, operating margin.
+	•	Investment: asset growth, capex/Sales.
+	•	Leverage: debt/equity.
+	•	Growth: 1y/3y EPS growth, sales growth.
+
+Transforms: daily cross-sectional ranks within sector/industry to reduce sector bias.
+(If no fundamentals, you can skip this block—the model still works with tech + liquidity.)
+
+⸻
+
+G) Cross-asset / Market Context
+	•	Beta to market (rolling 60-day).
+	•	Stock’s residual return = r_stock – beta×r_market (include as feature).
+	•	Sector momentum: sector average r_5, r_20; stock’s momentum minus sector momentum.
+	•	VIX level/change (or realized market vol).
+	•	Breadth: % of index members above SMA(50) (context).
+
+Why: 5-day edges often depend on regime and sector winds.
+
+⸻
+
+H) Price Geometry (simple “pattern” hints without deep nets)
+	•	Pivot proximity: distance to rolling 20-/60-day min/max.
+	•	Trend consistency: fraction of up days in last 10/20.
+	•	HL range compression: rolling (High-Low)/Close percentile—tight ranges often precede moves.
+
+⸻
+
+I) Interaction Features (LightGBM loves these)
+	•	Momentum × Vol (e.g., r_10 × (−vol_10)) to capture “quiet trend” vs “noisy jump”.
+	•	Reversal × Liquidity (e.g., −r_1 × turnover).
+	•	Breakout × Volume surge (20-day high flag × volume_surge).
+
+Create a few domain-plausible interactions; let LightGBM handle the rest.
+
+⸻
+
+J) Calendar / Seasonality (lightweight)
+	•	Day-of-week one-hot.
+	•	Month or quarter one-hot.
+	•	Turn-of-month flag (±3 days).
+
+⸻
+
+Recommended transforms (how to feed to LightGBM)
+	•	Within each date, compute z-scores or percentiles for most features across the universe.
+	•	For heavy-tailed positives (volumes, turnover, ATR): log(1+x), then z-score.
+	•	Winsorize each feature to the 1st/99th pct per date.
+	•	Sector-neutralize (optional): regress feature on sector dummies per date; use residuals.
+	•	Shift everything by +1 day before pairing with y (to avoid leakage).
+
+⸻
+
+Minimal feature set that usually works (start here)
+	1.	r_5, r_10, r_20 (z-scored per day)
+	2.	(P − SMA20)/SMA20, and SMA20 slope
+	3.	Realized vol_10 (log → z)
+	4.	Volume_surge = vol / SMA20(vol) (log → z)
+	5.	Dollar volume (log → z)
+	6.	Beta_60 and residual return (market-neutral flavor)
+	7.	Sector momentum (stock minus sector)
+	8.	Days to next earnings & post-earnings window flags
+	9.	Bollinger z = (P − μ20)/σ20
+	10.	HL range compression percentile
+
+That’s ~10–15 robust features—plenty for a strong baseline.
+
+⸻
+
+Leakage checks (don’t skip)
+	•	Fundamentals delay: only allow a fundamental datapoint to enter features N days after the filing date (choose N conservatively, e.g., 10–20 trading days).
+	•	Corporate actions: use adjusted OHLC for splits/dividends; ensure you don’t mix pre/post adjustment in the same window.
+	•	Survivorship: include delisted names in historical universe.
+	•	Look-ahead in rolling stats: rolling windows must end at t (not peek ahead); then shift(+1) before training.
+
+⸻
+
+Quick LightGBM tips
+	•	Use objective=‘regression’ (RMSE) or ‘poisson’ (sometimes robust for returns).
+	•	Regularize: feature_fraction≈0.7–0.9, bagging_fraction≈0.7–0.9, lambda_l1/l2>0.
+	•	Evaluate with time-series CV (walk-forward) and rank-IC (Spearman between preds and next 5-day returns), plus PnL after costs from a simple top/bottom decile portfolio.
+
+⸻
+
+If you want, say the word and I’ll generate a ready-to-run Python template that:
+	•	builds these features (with proper lags/normalization),
+	•	trains LightGBM with walk-forward CV,
+	•	and outputs rank-IC, turnover, Sharpe for a long/short decile backtest.
